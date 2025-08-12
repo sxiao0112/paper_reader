@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Academic Paper Reader</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.11.338/pdf.min.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        #pdf-viewer {
+            height: calc(100vh - 8rem);
+            overflow-y: auto;
+        }
+        .pdf-page {
+            margin-bottom: 1rem;
+            box-shadow: 0 0 10px rgba(0,0,0,0.1);
+            /* The canvas element itself will be responsive */
+            max-width: 100%; 
+            height: auto;
+        }
+        #chat-container {
+            height: calc(100vh - 8rem);
+        }
+        #highlight-ask-button {
+            position: absolute;
+            display: none;
+            background-color: #3B82F6;
+            color: white;
+            padding: 5px 10px;
+            border-radius: 5px;
+            cursor: pointer;
+            font-size: 14px;
+            z-index: 100;
+        }
+        .loader {
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #3498db;
+            border-radius: 50%;
+            width: 30px;
+            height: 30px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="bg-gray-100 text-gray-800">
+
+    <div class="container mx-auto p-4">
+        <header class="bg-white rounded-lg shadow p-4 mb-4 flex justify-between items-center">
+            <h1 class="text-2xl font-bold text-gray-700">Interactive Paper Reader</h1>
+            <div>
+                <input type="file" id="pdf-upload" class="hidden" accept="application/pdf">
+                <label for="pdf-upload" class="cursor-pointer bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-lg transition duration-300">
+                    Upload PDF
+                </label>
+            </div>
+        </header>
+
+        <main class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <!-- PDF Viewer -->
+            <div class="bg-white rounded-lg shadow p-4">
+                <h2 class="text-xl font-semibold mb-2 text-center" id="pdf-title">Upload a PDF to begin</h2>
+                <div id="pdf-viewer" class="border-2 border-dashed border-gray-300 rounded-lg p-4">
+                    <div id="pdf-render-area" class="flex flex-col items-center"></div>
+                </div>
+                 <div id="highlight-ask-button">Ask AI</div>
+            </div>
+
+            <!-- AI Chat -->
+            <div class="bg-white rounded-lg shadow p-4 flex flex-col">
+                <h2 class="text-xl font-semibold mb-2 text-center">AI Assistant</h2>
+                <div id="chat-container" class="border-2 border-gray-200 rounded-lg p-4 flex-1 overflow-y-auto">
+                    <div id="chat-messages" class="space-y-4">
+                        <div class="text-center text-gray-500">
+                            The summary and chat will appear here.
+                        </div>
+                    </div>
+                </div>
+                <div class="mt-4 flex">
+                    <input type="text" id="chat-input" class="flex-grow border border-gray-300 rounded-l-lg p-2 focus:outline-none focus:ring-2 focus:ring-blue-500" placeholder="Ask a question...">
+                    <button id="chat-send" class="bg-blue-500 hover:bg-blue-600 text-white font-bold py-2 px-4 rounded-r-lg transition duration-300">Send</button>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script>
+        // Set up PDF.js worker
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/2.11.338/pdf.worker.min.js';
+
+        const pdfUpload = document.getElementById('pdf-upload');
+        const pdfViewer = document.getElementById('pdf-viewer');
+        const pdfRenderArea = document.getElementById('pdf-render-area');
+        const pdfTitle = document.getElementById('pdf-title');
+        const chatMessages = document.getElementById('chat-messages');
+        const chatInput = document.getElementById('chat-input');
+        const chatSend = document.getElementById('chat-send');
+        const highlightAskButton = document.getElementById('highlight-ask-button');
+
+        let fullPaperText = '';
+        let currentPdf = null;
+        let isSummarizing = false;
+
+        // --- PDF Handling ---
+        pdfUpload.addEventListener('change', handlePdfUpload);
+
+        async function handlePdfUpload(event) {
+            const file = event.target.files[0];
+            if (file && file.type === 'application/pdf') {
+                pdfTitle.textContent = `Loading: ${file.name}`;
+                chatMessages.innerHTML = '<div class="text-center text-gray-500">Processing PDF...</div>';
+                
+                const fileReader = new FileReader();
+                fileReader.onload = async (e) => {
+                    const typedarray = new Uint8Array(e.target.result);
+                    await renderPdf(typedarray);
+                    await extractTextAndSummarize(typedarray);
+                    pdfTitle.textContent = file.name;
+                };
+                fileReader.readAsArrayBuffer(file);
+            }
+        }
+
+        async function renderPdf(data) {
+            pdfRenderArea.innerHTML = ''; // Clear previous PDF
+            const pdf = await pdfjsLib.getDocument(data).promise;
+            currentPdf = pdf;
+
+            // Get the width of the container to calculate the scale dynamically.
+            // The container has p-4, which is 1rem (16px) of padding on each side.
+            const containerWidth = pdfViewer.clientWidth - 32;
+
+            for (let i = 1; i <= pdf.numPages; i++) {
+                const page = await pdf.getPage(i);
+                
+                // Get the viewport at scale 1.0 to find the page's original width.
+                const initialViewport = page.getViewport({ scale: 1.0 });
+                
+                // Calculate the scale required to make the page fit the container's width.
+                const scale = containerWidth / initialViewport.width;
+                const viewport = page.getViewport({ scale: scale });
+                
+                const canvas = document.createElement('canvas');
+                const context = canvas.getContext('2d');
+                canvas.height = viewport.height;
+                canvas.width = viewport.width;
+                canvas.classList.add('pdf-page');
+
+                pdfRenderArea.appendChild(canvas);
+
+                const renderContext = {
+                    canvasContext: context,
+                    viewport: viewport
+                };
+                await page.render(renderContext).promise;
+            }
+        }
+
+        async function extractTextAndSummarize(data) {
+            isSummarizing = true;
+            setChatLoading(true, "Generating summary...");
+            const pdf = await pdfjsLib.getDocument(data).promise;
+            let textContent = '';
+
+            for (let i = 1; i <= pdf.numPages; i++) {
+                const page = await pdf.getPage(i);
+                const text = await page.getTextContent();
+                textContent += text.items.map(s => s.str).join(' ');
+            }
+            fullPaperText = textContent;
+            
+            const prompt = `Provide a detailed academic summary of the following paper. The summary should cover the key research questions, methodology, main findings, and conclusions. Here is the paper's text: \n\n${fullPaperText}`;
+            
+            await callGemini(prompt, 'summary');
+            isSummarizing = false;
+            setChatLoading(false);
+        }
+
+        // --- Highlighting and Contextual Questions ---
+        pdfViewer.addEventListener('mouseup', handleTextSelection);
+        
+        function handleTextSelection(event) {
+            const selection = window.getSelection();
+            const selectedText = selection.toString().trim();
+
+            if (selectedText.length > 10) { // Only show for meaningful selections
+                const range = selection.getRangeAt(0);
+                const rect = range.getBoundingClientRect();
+                const containerRect = pdfViewer.getBoundingClientRect();
+
+                highlightAskButton.style.display = 'block';
+                highlightAskButton.style.left = `${event.pageX}px`;
+                highlightAskButton.style.top = `${event.pageY - 35}px`;
+
+                highlightAskButton.onclick = () => {
+                    const question = prompt(`Ask a question about:\n\n"${selectedText}"`);
+                    if (question && question.trim() !== '') {
+                        const prompt = `In the context of the provided academic paper, please answer the following question about a specific highlighted section.\n\nFull Paper Text (for context):\n${fullPaperText}\n\nHighlighted Section:\n"${selectedText}"\n\nUser's Question:\n${question}`;
+                        callGemini(prompt, 'user');
+                    }
+                    highlightAskButton.style.display = 'none';
+                    window.getSelection().removeAllRanges();
+                };
+            } else {
+                 highlightAskButton.style.display = 'none';
+            }
+        }
+        
+        document.addEventListener('mousedown', (e) => {
+            if (e.target !== highlightAskButton) {
+                highlightAskButton.style.display = 'none';
+            }
+        });
+
+
+        // --- Chat Functionality ---
+        chatSend.addEventListener('click', sendChatMessage);
+        chatInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') {
+                sendChatMessage();
+            }
+        });
+
+        function sendChatMessage() {
+            const question = chatInput.value.trim();
+            if (question === '' || fullPaperText === '' || isSummarizing) return;
+
+            addMessageToChat('user', question);
+            chatInput.value = '';
+
+            const prompt = `Based on the following academic paper, answer the user's question. Paper Text: \n\n${fullPaperText}\n\nQuestion: ${question}`;
+            callGemini(prompt, 'user');
+        }
+
+        function addMessageToChat(sender, message) {
+            // Clear initial message if it exists
+            if (chatMessages.querySelector('.text-center')) {
+                chatMessages.innerHTML = '';
+            }
+            
+            const messageDiv = document.createElement('div');
+            messageDiv.classList.add('p-3', 'rounded-lg', 'max-w-xl');
+            
+            if (sender === 'user') {
+                messageDiv.classList.add('bg-blue-100', 'self-end', 'ml-auto');
+                messageDiv.textContent = message;
+            } else { // AI
+                messageDiv.classList.add('bg-gray-200', 'self-start', 'mr-auto');
+                // Using innerHTML to render markdown-like formatting
+                message = message.replace(/\n/g, '<br>');
+                messageDiv.innerHTML = message;
+            }
+            chatMessages.appendChild(messageDiv);
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+        }
+        
+        function setChatLoading(isLoading, message = "Thinking...") {
+            let loadingDiv = document.getElementById('loading-indicator');
+            if (isLoading) {
+                if (!loadingDiv) {
+                    loadingDiv = document.createElement('div');
+                    loadingDiv.id = 'loading-indicator';
+                    loadingDiv.classList.add('flex', 'items-center', 'space-x-2', 'p-3', 'rounded-lg', 'bg-gray-200', 'self-start', 'mr-auto');
+                    loadingDiv.innerHTML = `<div class="loader"></div> <span>${message}</span>`;
+                    chatMessages.appendChild(loadingDiv);
+                    chatMessages.scrollTop = chatMessages.scrollHeight;
+                }
+            } else {
+                if (loadingDiv) {
+                    loadingDiv.remove();
+                }
+            }
+        }
+
+
+        // --- Gemini API Call ---
+        async function callGemini(prompt, type) {
+            setChatLoading(true);
+            const apiKey = ""; // Leave empty, handled by environment
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+            
+            const payload = {
+                contents: [{ role: "user", parts: [{ text: prompt }] }]
+            };
+
+            try {
+                const response = await fetch(apiUrl, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+
+                if (!response.ok) {
+                    throw new Error(`API call failed with status: ${response.status}`);
+                }
+
+                const result = await response.json();
+                let text = 'Sorry, I could not process that request.';
+                if (result.candidates && result.candidates.length > 0 &&
+                    result.candidates[0].content && result.candidates[0].content.parts &&
+                    result.candidates[0].content.parts.length > 0) {
+                    text = result.candidates[0].content.parts[0].text;
+                }
+                
+                setChatLoading(false);
+                if (type === 'summary') {
+                    chatMessages.innerHTML = ''; // Clear "processing" message
+                    addMessageToChat('ai', `Here is a summary of the paper:\n\n${text}`);
+                } else {
+                    addMessageToChat('ai', text);
+                }
+
+            } catch (error) {
+                console.error("Gemini API Error:", error);
+                setChatLoading(false);
+                addMessageToChat('ai', 'There was an error communicating with the AI. Please try again.');
+            }
+        }
+    </script>
+</body>
+</html>
+
